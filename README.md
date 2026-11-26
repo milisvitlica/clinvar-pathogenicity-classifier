@@ -1,249 +1,170 @@
 # ClinVar Pathogenicity Classifier
 
-Predict variant pathogenicity (**pathogenic** vs **benign**) from curated ClinVar
-expert-reviewed variants, enriched with UniProt protein feature annotations
-(domains, sites, distance to nearest feature, etc.).
+Predicts whether a genetic variant is **pathogenic** or **benign**, using expert-reviewed
+ClinVar labels plus protein features from UniProt and conservation (phyloP).
 
-Evaluation is **gene-grouped**: the same gene never appears in both train and test
-partitions, so reported metrics estimate performance on held-out genes.
+Models are tested on **genes they have never seen**: a gene is never in both train and test.
 
-## Pipeline
-
-```
-ingest_*.py                         -> data/raw/
-clean_*.py                          -> data/processed/
-join_clinvar_uniprot.py             -> clinvar_uniprot_joined.parquet
-position_matching_clinvar_uniprot.py -> clinvar_uniprot_position_matched.parquet
-features.py / cv_train_eval          -> matrices, splits, nested CV metrics
-final_catboost.py                    -> deployable CatBoost model + threshold
-
-# model feature (conservation; PP3/BP4-style, not BA1):
-ingest_phylop.py                     -> phylop_clean.parquet
-
-# optional EDA (not used for training):
-ingest_gnomad.py / clean_gnomad.py / join_clinvar_gnomad.py
-```
-
-## Getting started
+## Setup
 
 ```bash
 python3 -m venv venv
-source venv/bin/activate          # Windows PowerShell: .\venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
+source venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env              # set PROJECT_ROOT to this folder's absolute path
-```
-
-Register the venv as a Jupyter kernel:
-
-```bash
+cp .env.example .env        # set PROJECT_ROOT to this folder's absolute path
 python -m ipykernel install --user --name clinvar-clf --display-name "Python (clinvar-clf)"
 ```
 
-## Build the dataset
+## 1. Build the data
 
-Run in order (ingest needs network):
-
-```bash
-python src/ingest_clinvar.py      # -> data/raw/clinvar_reliable_grch38.parquet
-python src/clean_clinvar.py       # -> clinvar_clean.parquet (P/B) + clinvar_clean_vus.parquet
-
-python src/ingest_uniprot.py      # -> data/raw/uniprot_human_reviewed.parquet
-python src/clean_uniprot.py       # -> data/processed/uniprot_clean.parquet
-
-python src/join_clinvar_uniprot.py              # gene-level join (labelled)
-python src/position_matching_clinvar_uniprot.py # AA position + UniProt feature context
-```
-
-Optional **EDA** population frequencies (not model features — ClinVar labels already
-use ACMG BA1/BS1/PM2, so AF is circular with the target):
+Run in order (the ingest steps need internet):
 
 ```bash
-python src/ingest_gnomad.py         # gnomAD v4 AF for ClinVar SNVs (GraphQL; skips IDs already saved)
-python src/clean_gnomad.py          # -> data/processed/gnomad_clean.parquet
-python src/join_clinvar_gnomad.py   # left-join AF onto the position-matched table
+python src/ingest_clinvar.py
+python src/clean_clinvar.py
+python src/ingest_uniprot.py
+python src/clean_uniprot.py
+python src/join_clinvar_uniprot.py
+python src/position_matching_clinvar_uniprot.py
+python src/ingest_phylop.py
 ```
 
-Optional VUS inference table (same QC filters; not used for training):
+Result: `data/processed/clinvar_uniprot_position_matched.parquet`.
+
+Optional: add `--vus` to the two `join_` / `position_matching_` steps to build the table of
+**VUS** (variants of uncertain significance). VUS are **never used for training**, only scored at the end.
+gnomAD frequencies (`ingest_gnomad.py`, ...) are for EDA only, because ClinVar labels already use them.
+
+## 2. Evaluate models (one nested gene CV for all algorithms)
 
 ```bash
-python src/join_clinvar_uniprot.py --vus
-python src/position_matching_clinvar_uniprot.py --vus
-# -> data/processed/clinvar_uniprot_position_matched_vus.parquet
-python src/join_clinvar_gnomad.py --vus   # optional EDA only
+python src/run_nested_cv.py        # slow: all algorithms x 5 outer folds x 12 trials
 ```
 
-PhyloP conservation (UCSC hg38 phyloP100way) **is** a model feature:
+It compares XGBoost, logistic regression, random forest and CatBoost in a single nested CV
+(full step-by-step in [`docs/NESTED_CV.md`](docs/NESTED_CV.md)). It prints the results and writes
+`logs/nested_cv/compare/`. **`SUMMARY.md` there is the one place to look**: results, ECE, all genes vs
+excl. BRCA1/2, the Platt check, winner consistency and overfit checks. Per-gene metrics are in `per_gene.csv`.
+
+- **Outer loop (5 folds):** hold out one fold of genes as the test set. These scores are the ones to report.
+- **Inner loop:** on the remaining folds, each algorithm tries 12 random hyperparameter sets (including
+  `n_estimators`) and keeps its best by lowest **log-loss**. The algorithm with the best inner log-loss is
+  **selected** for that fold.
+- The outer score of the selected algorithm ("SELECTED pipeline") is the honest estimate of
+  "choose algorithm, tune, fit". The per-algorithm columns are only a comparison.
+- A **phyloP-only baseline** (logistic regression on that one feature) is scored on the same folds but never selected.
+  Its row, and the paired "gain" table, show what the model adds beyond conservation alone.
+- Every outer fold scores the **same** 12 candidates, so the per-fold winners can be compared.
+- No early stopping, no class weighting, and **no threshold tuning in the CV**: hard labels use a fixed cutoff of 0.5.
+- Each outer fold has its own winner. They are for evaluation only; the model you ship is chosen in step 3.
+
+Every run leaves a log: `logs/nested_cv/compare/SUMMARY.md`
+(selected algorithm and hyperparameters per outer fold, whether those winners agree across folds, margin over
+the runner-up, overfit table) and `tuning_trials.csv` (every trial).
+
+What the notebook reports:
+
+| Metric | Meaning |
+|---|---|
+| **Log-loss** (headline) | Quality of the probabilities. Lower is better. |
+| ROC-AUC | How well it ranks pathogenic above benign. |
+| Per-gene mean / median | Score inside each held-out gene: "a typical new gene". |
+| Excluding BRCA1/BRCA2 | Same numbers without the two huge genes that dominate the data. |
+| Reliability curve + ECE | Does "80%" really mean 80% pathogenic? (see glossary) |
+| phyloP-only baseline | What the model adds beyond conservation alone (paired by outer fold). |
+| Train vs test gap | Overfit check: score on training genes minus score on held-out genes. |
+| Winner consistency | Do the 5 per-fold winning hyperparameter sets agree? (`winner_consistency`) |
+
+The extra reports come from `src/cv_report.py` (`report_nested_cv(cv_result)`).
+
+> **Threshold:** every hard-label metric in the nested CV (accuracy, precision, recall, F1, confusion matrix) uses the
+> fixed **0.5** cutoff. The final model's threshold is tuned separately in `run_final_tuning.py` (stage 3 only stores it),
+> so its precision and recall will differ. Log-loss, Brier, ROC-AUC, PR-AUC and calibration do not depend on the cutoff.
+
+**Is Platt scaling needed?** `calibration_check(cv_result)` compares raw scores with Platt and
+isotonic recalibration, each fitted on the other folds' predictions, and prints the per-fold
+change in log-loss plus the calibration slope and intercept. Add Platt only if it clearly helps in nearly every fold.
+
+
+## 3. Final model and predictions
+
+Three more scripts, run in order:
 
 ```bash
-python src/ingest_phylop.py       # -> data/processed/phylop_clean.parquet
+python src/run_final_tuning.py     # tune on ALL labelled data: pick algorithm, hyperparameters, threshold
+python src/train_final_model.py    # train exactly that winner on all labelled data, save to models/
+python src/infer_final_model.py    # score the ClinVar VUS -> data/processed/vus_inference_predictions.parquet
 ```
 
-Joined at train/inference time in `prepare_modeling_frame` / `prepare_inference_frame`.
-PhyloP is sometimes ACMG **PP3/BP4**, as supporting/moderate computational evidence,
-not stand-alone like **BA1**. Milder label leakage than gnomAD AF; gene-holdout
-does not remove it (constraint is per-site). Re-run nested CV / `final_catboost.py`
-after ingest so the shipped model includes `phylop_100way`.
+1. **`run_final_tuning.py`**: the same search as the nested CV, once, with no test fold. The algorithm with the lowest
+   gene-CV log-loss wins, with its hyperparameters. The decision threshold is then tuned on the winner's out-of-fold
+   predictions (Youden by default). Logs everything to `logs/final/algorithm_selection/SUMMARY.md`. Trains nothing.
+2. **`train_final_model.py`**: reads that winner from the log and fits it on every labelled variant (no search) and saves
+   `models/final_model.joblib` + `final_model_meta.json`. Works for all four algorithms.
+3. **`infer_final_model.py`**: scores every VUS with the saved model and threshold, and writes the predictions with
+   the input features. `notebooks/modeling/final/explore_vus_predictions.ipynb` only reads that file (plus the nested-CV
+   result) and explores it: share called pathogenic, probability distribution, per gene, vs phyloP, most confident calls.
 
-## Modeling
+The nested-CV scores are the performance estimate. The final model's own tuning score is not.
 
-### Features
+## Things to know
 
-Structured features from the position-matched table (gene-proxy / high-cardinality
-identity fields such as Chromosome, Length, and free-text domain notes are
-**excluded**). Includes protein position, distance to closest UniProt feature,
-overlap flags (`in_domain`, …), `closest_feature_type`, alleles, and
-`phylop_100way` (UCSC 100-way vertebrate conservation at the GRCh38 reference base).
+- **Class balance** is about 55% pathogenic overall, but between 36% and 74% per fold.
+- **BRCA1 and BRCA2** are 31% of all variants, so always look at the per-gene numbers too.
+- **PhyloP is a very strong feature and it is partly circular.** ROC-AUC is about 0.69 without it and 0.89 with it.
+  ClinVar labellers use conservation as supporting evidence (ACMG PP3/BP4), so some of its lift is labellers agreeing
+  with themselves. We keep it, because without it the model has almost no signal.
+- **The pooled scores are probably optimistic for VUS.** The training labels contain many easy variants: nonsense
+  (18%, almost all pathogenic) and synonymous (19%, almost all benign), while most VUS (83%) are missense (41% of the
+  training set). Scores are **not** broken down by variant class; treat this as a caveat.
+- **Most VUS are in genes that are also in the training data** (99.7% of VUS rows; 121 of 124 VUS genes).
+  Our CV hides whole genes, so it measures the harder case "a gene the model has never seen". For VUS
+  in a gene we trained on, the model could also learn that gene's pathogenic rate (a gene-level prior),
+  and the score would probably be better than the CV suggests. Testing that needs a different CV
+  that splits variants within a gene, which is a separate project (see the glossary).
+- **Many trees do not mean overfitting.** `n_estimators` is chosen by held-out-gene log-loss, so a
+  value that overfits loses. A random forest never overfits from more trees. All tree models search 100 to 400 trees in steps of 50. The
+  train-vs-test gap and an edge-of-range check are logged. A random forest's train gap is large by construction;
+  compare test scores.
+- **Nested CV is still sensible with 137 genes**, but noisy: the effective sample size is about the number
+  of genes, not 11.5k variants. See `docs/NESTED_CV.md`.
+- **The model calls 72% of VUS pathogenic**, against 55% among the labelled variants. VUS are mostly missense at
+  conserved positions, where phyloP pushes the score up; see `explore_vus_predictions.ipynb`.
 
-gnomAD allele frequencies are available for EDA (`notebooks/eda/gnomad_eda.ipynb`)
-but are **not** in the model matrix: ClinVar P/B labels already use ACMG BA1/BS1/PM2.
+## Glossary
 
-PhyloP sometimes PP3/BP4, as supporting/moderate computational evidence, not
-stand-alone like BA1.
+- **Log-loss:** average penalty for the probabilities. Confidently wrong answers cost a lot. Lower is better.
+- **ECE (expected calibration error):** sort predictions into probability bins (say 0-10%, 10-20%, ...).
+  In each bin, compare the average predicted probability with the share that was really pathogenic, and
+  average those gaps weighted by bin size. ECE 0.02 means "off by 2 percentage points on average";
+  0 is perfect. The reliability curve is the same comparison drawn as a plot.
+- **Gene-level prior:** a gene's overall pathogenic rate (14% in RUNX1, 96% in PAH). A model that has
+  seen a gene's labelled variants can use that rate as a starting guess for the gene's other variants.
+  Under gene-held-out CV the model never sees the gene, so it cannot. For VUS in training genes,
+  it could. Testing this needs a CV that splits variants within genes (the **variant-level split**),
+  which would be optimistic as a general estimate, so we keep it as a separate decision.
+- **VUS:** variant of uncertain significance. No label yet. Only scored at the end.
 
-XGBoost and CatBoost consume categoricals natively. Elastic-net logistic and
-random forest use `encode_for_sklearn()`: median-impute + scale numerics, one-hot
-cats fitted on the training frame only (`handle_unknown=ignore`).
-
-### Two-stage protocol
-
-| Stage | What | Purpose |
-|-------|------|---------|
-| **1. Nested gene CV** | Outer test folds + inner tune | **Honest KPIs** on held-out genes |
-| **2. Single-loop gene CV** on all labelled data | Pick one `θ*`, `n_estimators*`, threshold | **Deploy hyperparameters** |
-| then | Fit on **all** labelled rows | Ship `models/catboost_final_*.cbm` |
-
-Nested CV produces a *different* hyperparam set per outer fold — it is for
-evaluation, not a single production config. Stage 2 re-tunes once on the full
-labelled table so the shipped model has one coherent setting. The stage-2 tune
-score (e.g. inner mean ROC-AUC ≈ 0.67) is a **selection diagnostic only** — do
-not report it as model performance.
-
-### Honest performance (nested CV)
-
-```bash
-python src/cv_train_eval.py          # write data/processed/cv_folds.parquet
-# then open notebooks/modeling/cv/cv_xgboost.ipynb
-```
-
-Gene-grouped **nested CV** (`src/cv_train_eval.py` / `notebooks/modeling/cv/cv_xgboost.ipynb`):
-
-- Outer folds → test metrics (report these)
-- Inner CV (on the outer-train pool only) → hyperparameters, tree budget
-  (`n_estimators` = median of inner `best_iteration+1`), and decision threshold
-- Fits use `scale_pos_weight` from training label counts
-- Threshold: **Youden's J**, median of per-inner-fold cutoffs (not pooled scores;
-  plain F1 often collapses to near-all-pathogenic on path-heavy folds)
-
-**Report:**
-
-- **ROC-AUC** and **PR-AUC** as mean ± std across outer folds (threshold-free)
-- **Precision / recall / accuracy / F1 / confusion matrix** at the Youden cutoff
-
-Do not use pooled OOF ROC as the headline number (fold score scales differ).
-
-### Holdout baseline (optional)
-
-```bash
-python src/features.py               # optional train/valid/test parquets
-```
-
-### Final classifier (single-loop CV tune → fit all)
-
-After nested CV, choose deploy settings with a **standard (single-loop) gene CV**
-on the full labelled table, then fit on every labelled row:
-
-```bash
-python src/final_catboost.py
-# or notebooks/modeling/final/train_final_catboost.ipynb
-```
-
-Writes:
-
-- `models/catboost_final_pathogenicity.cbm` — CatBoost model
-- `models/catboost_final_pathogenicity_meta.json` — threshold, params, feature schema,
-  `tune_inner_mean_roc_auc` (diagnostic only)
-
-XGBoost stage-2 notebooks remain under `notebooks/modeling/final/deprecated/`
-(`python src/final_model.py`).
-
-### Inference
-
-```bash
-# notebooks/modeling/final/infer_catboost.ipynb
-```
-
-Scores **ClinVar VUS** from `clinvar_uniprot_position_matched_vus.parquet` with the
-saved CatBoost model + Youden threshold (writes `data/processed/vus_inference_predictions.parquet`).
-API: `predict_pathogenicity()` / `prepare_inference_frame()` in `src/`.
-
-## Notebooks
-
-### EDA (`notebooks/eda/`)
-
-- `clinvar_eda.ipynb`
-- `uniprot_eda.ipynb`
-- `joined_clinvar_uniprot_eda.ipynb`
-- `position_matching_eda.ipynb`
-- `gnomad_eda.ipynb`
-- `phylop_eda.ipynb`
-
-### Modeling (`notebooks/modeling/`)
-
-Stage 1 lives in `cv/` (compare algorithms on the same gene folds).
-The winner is the only model that goes to `final/` for full-data train + inference.
-
-- `cv/cv_xgboost.ipynb` — nested CV (XGBoost reference)
-- `cv/cv_logistic.ipynb` — elastic-net logistic (one-hot cats)
-- `cv/cv_random_forest.ipynb` — random forest (one-hot cats)
-- `cv/cv_catboost.ipynb` — CatBoost (native categoricals)
-- `cv/conclusions.md` — nested-CV comparison → **CatBoost** for inference
-- `final/train_final_catboost.ipynb` — full-data CV tune → deploy model
-- `final/infer_catboost.ipynb` — score new rows (e.g. VUS)
-- `final/deprecated/` — previous XGBoost train / infer notebooks
-
-## Project layout
+## Folders
 
 ```
 src/
-  ingest_clinvar.py / ingest_uniprot.py
-  clean_clinvar.py / clean_uniprot.py
-  join_clinvar_uniprot.py
-  position_matching_clinvar_uniprot.py
-  ingest_gnomad.py / clean_gnomad.py / join_clinvar_gnomad.py  # EDA only
-  ingest_phylop.py           # UCSC phyloP100way (model feature)
-  features.py                # matrices, encoding, fit helpers; optional holdout split
-  cv_train_eval.py           # gene CV folds + nested CV (honest KPIs)
-  cv_baselines.py            # nested CV for logistic / RF / CatBoost
-  final_catboost.py          # single-loop full-data tune + fit all + inference
-  final_model.py             # XGBoost stage 2 (kept; notebooks deprecated)
+  ingest_*.py, clean_*.py, join_*.py, position_matching_*.py   build the data
+  features.py        feature matrix, XGBoost fit, metrics
+  cv_train_eval.py   gene folds + XGBoost search space
+  cv_baselines.py    per-algorithm fit, inner tuning, outer scoring
+  cv_compare.py      ONE nested CV that compares and selects among all algorithms
+  cv_report.py       per-gene, BRCA1/2-excluded and calibration reports
+  run_log.py         writes the hyperparameter-selection logs
+  run_nested_cv.py   stage 1: nested CV comparing all algorithms
+  run_final_tuning.py  stage 2: final tuning CV -> winner + threshold (logged)
+  train_final_model.py stage 3: train the winner on all data
+  infer_final_model.py stage 4: score the VUS with the final model
+docs/
+  NESTED_CV.md       how hyperparameters are chosen (evaluation vs final model)
+logs/                hyperparameter-selection logs (small text files, safe to commit)
 notebooks/
-  eda/
-    clinvar_eda.ipynb
-    uniprot_eda.ipynb
-    joined_clinvar_uniprot_eda.ipynb
-    position_matching_eda.ipynb
-    gnomad_eda.ipynb             # optional; AF not used in training
-    phylop_eda.ipynb             # phyloP100way (model feature; PP3/BP4 caveat)
-  modeling/
-    cv/
-      cv_xgboost.ipynb           # stage 1: nested CV (XGBoost)
-      cv_logistic.ipynb          # elastic-net logistic
-      cv_random_forest.ipynb     # random forest
-      cv_catboost.ipynb          # CatBoost
-      conclusions.md             # pick winner for inference (CatBoost)
-    final/                       # winner only (CatBoost)
-      train_final_catboost.ipynb # stage 2: full-data CV tune → deploy model
-      infer_catboost.ipynb       # score new rows (e.g. VUS)
-      deprecated/                # previous XGBoost stage-2 notebooks
-data/
-  raw/          # gitignored
-  processed/    # gitignored
-models/         # gitignored (*.json model + meta)
+  eda/               data exploration
+  modeling/final/    explore_vus_predictions (reads the VUS predictions, no training)
+data/  models/       generated, not in git
 ```
-
-## Notes
-
-- Target: ClinVar `label` ∈ {pathogenic, benign} (expert-reviewed SNVs after cleaning).
-- Splits are by **gene**, not by random variants.
-- Mega-genes (e.g. BRCA1/2) can dominate some folds; interpret fold-wise metrics with that in mind.

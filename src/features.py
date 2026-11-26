@@ -31,9 +31,11 @@ from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import (
     average_precision_score,
+    brier_score_loss,
     classification_report,
     confusion_matrix,
     f1_score,
+    log_loss,
     precision_recall_curve,
     roc_auc_score,
     roc_curve,
@@ -245,6 +247,15 @@ def prepare_modeling_frame(df: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("Modeling rows are missing gene labels needed for the group split.")
 
     return frame
+
+
+PHYLOP_CAVEAT = (
+    "CAVEAT: phyloP conservation is the dominant feature and is partly circular: ClinVar labellers use "
+    "conservation as supporting evidence (ACMG PP3/BP4), so some of its lift is labellers agreeing with themselves. "
+    "The pooled scores are also flattered by easy variant classes (nonsense variants are almost all pathogenic, "
+    "synonymous almost all benign), while most VUS are missense. Read the pooled scores as optimistic for VUS; "
+    "they are not broken down by variant class."
+)
 
 
 def prepare_inference_frame(
@@ -492,101 +503,67 @@ def run_split(
     return frames
 
 
-def scale_pos_weight_from_labels(y: pd.Series | np.ndarray) -> float:
-    """XGBoost ``scale_pos_weight`` ≈ n_negative / n_positive (benign / pathogenic)."""
-    y = np.asarray(y).astype(int)
-    n_pos = int((y == 1).sum())
-    n_neg = int((y == 0).sum())
-    if n_pos == 0:
-        return 1.0
-    return float(n_neg / n_pos)
+def probability_metrics(y_true: pd.Series | np.ndarray, proba: np.ndarray) -> dict:
+    """Log-loss and Brier score (lower is better; both reward calibrated probabilities)."""
+    y_true = np.asarray(y_true).astype(int)
+    proba = np.clip(np.asarray(proba, dtype=float), 1e-15, 1 - 1e-15)
+    return {
+        "log_loss": float(log_loss(y_true, proba, labels=[0, 1])),
+        "brier": float(brier_score_loss(y_true, proba)),
+    }
 
 
 def make_xgb_model(
     *,
     seed: int = DEFAULT_SEED,
     n_estimators: int = 500,
-    early_stopping_rounds: int | None = 50,
     n_jobs: int = 4,
     **params,
 ) -> XGBClassifier:
-    """Build an XGBClassifier with project defaults; ``params`` override defaults."""
+    """Build an XGBClassifier with project defaults; ``params`` override defaults.
+
+    No early stopping: ``n_estimators`` is an ordinary hyperparameter (it may also
+    arrive inside ``params``, where it takes precedence over the keyword).
+    """
+    params = dict(params)
+    n_estimators = int(params.pop("n_estimators", n_estimators))
     model_params = {**DEFAULT_XGB_PARAMS, **params}
-    kwargs: dict = dict(
+    return XGBClassifier(
         n_estimators=n_estimators,
         objective="binary:logistic",
-        eval_metric="aucpr",
+        eval_metric="logloss",
         enable_categorical=True,
         tree_method="hist",
         random_state=seed,
         n_jobs=n_jobs,
         **model_params,
     )
-    if early_stopping_rounds is not None:
-        kwargs["early_stopping_rounds"] = early_stopping_rounds
-    return XGBClassifier(**kwargs)
 
 
 def fit_predict(
     train_df: pd.DataFrame,
-    valid_df: pd.DataFrame,
     test_df: pd.DataFrame,
     params: dict | None = None,
     *,
     seed: int = DEFAULT_SEED,
-) -> tuple[XGBClassifier, np.ndarray, float, float]:
-    """Fit on train (early stop on valid); return model, test proba, valid AUC, test AUC."""
+) -> tuple[XGBClassifier, np.ndarray, float, np.ndarray]:
+    """Fit on all of ``train_df`` (fixed ``n_estimators`` from ``params``); score ``test_df``.
+
+    Returns model, test probabilities, test ROC-AUC, and the in-sample (train)
+    probabilities used for overfit checks. No validation fold and no class
+    weighting: probabilities keep the training prevalence (calibration).
+    """
     params = dict(params or {})
-    X_train, y_train = build_feature_matrix(train_df)
-    X_valid, y_valid = build_feature_matrix(valid_df)
-    X_test, y_test = build_feature_matrix(test_df)
-    X_train, X_valid, X_test = align_categories_to_train(X_train, X_valid, X_test)
-
-    if "scale_pos_weight" not in params:
-        params["scale_pos_weight"] = scale_pos_weight_from_labels(y_train)
-
-    model = make_xgb_model(seed=seed, **params)
-    model.fit(
-        X_train,
-        y_train,
-        eval_set=[(X_valid, y_valid)],
-        verbose=False,
-    )
-    proba_valid = model.predict_proba(X_valid)[:, 1]
-    proba_test = model.predict_proba(X_test)[:, 1]
-    valid_auc = float(roc_auc_score(y_valid, proba_valid))
-    test_auc = float(roc_auc_score(y_test, proba_test))
-    return model, proba_test, valid_auc, test_auc
-
-
-def fit_predict_fixed_trees(
-    train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
-    params: dict | None = None,
-    *,
-    n_estimators: int,
-    seed: int = DEFAULT_SEED,
-) -> tuple[XGBClassifier, np.ndarray, float]:
-    """Fit on all of ``train_df`` with a fixed tree budget (no early-stopping holdout)."""
-    params = dict(params or {})
-    n_estimators = max(1, int(n_estimators))
     X_train, y_train = build_feature_matrix(train_df)
     X_test, y_test = build_feature_matrix(test_df)
     X_train, X_test = align_categories_to_train(X_train, X_test)
 
-    if "scale_pos_weight" not in params:
-        params["scale_pos_weight"] = scale_pos_weight_from_labels(y_train)
-
-    model = make_xgb_model(
-        seed=seed,
-        n_estimators=n_estimators,
-        early_stopping_rounds=None,
-        **params,
-    )
+    model = make_xgb_model(seed=seed, **params)
     model.fit(X_train, y_train, verbose=False)
     proba_test = model.predict_proba(X_test)[:, 1]
+    proba_train = model.predict_proba(X_train)[:, 1]
     test_auc = float(roc_auc_score(y_test, proba_test))
-    return model, proba_test, test_auc
+    return model, proba_test, test_auc, proba_train
 
 
 def pick_threshold(
@@ -618,6 +595,13 @@ def pick_threshold(
         f1 = 2 * precision[:-1] * recall[:-1] / (precision[:-1] + recall[:-1] + 1e-12)
         return float(thresholds[int(np.argmax(f1))])
     raise ValueError(f"Unknown threshold method: {method}")
+
+
+THRESHOLD_NOTE = (
+    "Hard-label metrics (accuracy, precision, recall, F1, confusion matrix) in the nested CV ALL use the fixed "
+    "0.5 cutoff. The deployed model's cutoff is tuned separately (run_final_tuning.py, see logs/final/), so its "
+    "precision and recall will differ. Log-loss, Brier, ROC-AUC, PR-AUC and calibration do not depend on the cutoff."
+)
 
 
 def classification_metrics_at_threshold(
@@ -685,8 +669,8 @@ def train_holdout_model(
         frames = run_split(seed=seed)
     train_df, valid_df, test_df = frames["train"], frames["valid"], frames["test"]
 
-    model, proba_test, valid_auc, test_auc = fit_predict(
-        train_df, valid_df, test_df, params=params, seed=seed
+    model, proba_test, test_auc, _ = fit_predict(
+        train_df, test_df, params=params, seed=seed
     )
 
     X_train, y_train = build_feature_matrix(train_df)
@@ -727,7 +711,7 @@ def train_holdout_model(
         },
         "metrics": metrics_table,
         "importance": importance,
-        "valid_auc": valid_auc,
+        "valid_auc": float(roc_auc_score(y_valid, proba_valid)),
         "test_auc": test_auc,
     }
 
