@@ -1,6 +1,6 @@
 # Which algorithm to deploy
 
-Written 2026-11-25T23:37 (git commit: 053ff54).
+Written 2026-11-26T16:25 (git commit: aaf8520).
 Protocol: `docs/NESTED_CV.md`.
 
 ## How it was chosen
@@ -14,38 +14,38 @@ The same rule the nested CV scored, run once on **all** labelled data
 
 ## Result: **catboost**
 
-- hyperparameters: `{"subsample": 0.8, "n_estimators": 400, "learning_rate": 0.03, "l2_leaf_reg": 3.0, "depth": 4}`
-- tune log-loss: 0.3998 (optimistic: it was picked for being lowest, do not report it)
+- hyperparameters: `{"subsample": 0.7, "n_estimators": 300, "learning_rate": 0.05, "l2_leaf_reg": 1.0, "depth": 6}`
+- tune log-loss: 0.2220 (optimistic: it was picked for being lowest, do not report it)
 
 | estimator | inner_log_loss | n_estimators | params | selected |
 |---|---|---|---|---|
-| xgboost | 0.4105 | 300.0000 | {"subsample": 0.9, "reg_lambda": 1.0, "n_estimators": 300, "min_child_weight": 5, "max_depth": 3, "learning_rate": 0.05, "colsample_bytree": 0.7} | False |
-| logistic | 0.4679 |  | {"l1_ratio": 0.0, "C": 0.1} | False |
-| random_forest | 0.4272 | 300.0000 | {"n_estimators": 300, "min_samples_leaf": 10, "max_features": 0.5, "max_depth": 10} | False |
-| catboost | 0.3998 | 400.0000 | {"subsample": 0.8, "n_estimators": 400, "learning_rate": 0.03, "l2_leaf_reg": 3.0, "depth": 4} | True |
+| xgboost | 0.2228 | 300.0000 | {"subsample": 0.7, "reg_lambda": 5.0, "n_estimators": 300, "min_child_weight": 1, "max_depth": 3, "learning_rate": 0.05, "colsample_bytree": 0.9} | False |
+| logistic | 0.2311 |  | {"l1_ratio": 0.0, "C": 10.0} | False |
+| random_forest | 0.2404 | 300.0000 | {"n_estimators": 300, "min_samples_leaf": 10, "max_features": 0.5, "max_depth": 10} | False |
+| catboost | 0.2220 | 300.0000 | {"subsample": 0.7, "n_estimators": 300, "learning_rate": 0.05, "l2_leaf_reg": 1.0, "depth": 6} | True |
 
 ## Decision threshold (tuned for the deployed model)
 
 The winner was rerun leaving each gene fold out in turn, giving an out-of-fold probability for every
 labelled variant (made by models that never saw that gene). The cutoff was tuned on those
-probabilities with method `youden`: **0.507**.
+probabilities with method `youden`: **0.521**.
 Log-loss and ROC-AUC do not depend on the cutoff; it only changes the hard labels.
 
 | rule | threshold | accuracy | precision | recall | f1 | tn | fp | fn | tp |
 |---|---|---|---|---|---|---|---|---|---|
-| fixed 0.5 | 0.5000 | 0.8202 | 0.8345 | 0.8391 | 0.8368 | 4154 | 1057 | 1022 | 5330 |
-| tuned (youden) | 0.5069 | 0.8215 | 0.8377 | 0.8372 | 0.8375 | 4181 | 1030 | 1034 | 5318 |
+| fixed 0.5 | 0.5000 | 0.9123 | 0.9222 | 0.9178 | 0.9200 | 4719 | 492 | 522 | 5830 |
+| tuned (youden) | 0.5210 | 0.9130 | 0.9266 | 0.9140 | 0.9203 | 4751 | 460 | 546 | 5806 |
 
 The tuned row is slightly optimistic (the cutoff was fitted on the same out-of-fold predictions it is scored on).
 
-## Confusion matrix at the deployed threshold (0.507)
+## Confusion matrix at the deployed threshold (0.521)
 
 All 11563 labelled variants, each predicted by a model that never saw its gene (rows = truth):
 
 | | predicted benign | predicted pathogenic |
 |---|---|---|
-| benign | 4181 | 1030 |
-| pathogenic | 1034 | 5318 |
+| benign | 4751 | 460 |
+| pathogenic | 546 | 5806 |
 
 ## Feature importance of the deployed configuration
 
@@ -54,16 +54,16 @@ The winner's own measure (not comparable across algorithms; compare the ranking)
 
 | feature | mean | std |
 |---|---|---|
-| phylop_100way | 45.2269 | 1.4499 |
-| AlternateAlleleVCF | 11.6005 | 1.7090 |
-| closest_feature_type | 10.2667 | 1.4287 |
-| protein_position | 9.2817 | 1.3364 |
-| ReferenceAlleleVCF | 8.6890 | 1.6565 |
-| relative_protein_position | 6.7303 | 0.9236 |
-| has_protein_position | 2.7011 | 0.9320 |
-| distance_to_closest_feature | 2.4826 | 0.5779 |
-| in_region | 0.8308 | 0.2319 |
-| in_disulfide | 0.7769 | 0.2491 |
+| variant_type | 39.4006 | 1.7402 |
+| phylop_100way | 15.7540 | 0.4410 |
+| closest_feature_type | 8.7108 | 0.4539 |
+| protein_position | 6.5674 | 1.1532 |
+| grantham | 6.2270 | 0.7451 |
+| relative_protein_position | 5.7080 | 0.7959 |
+| blosum62 | 4.9439 | 1.4411 |
+| ReferenceAlleleVCF | 3.0062 | 0.3051 |
+| AlternateAlleleVCF | 2.7230 | 0.3881 |
+| distance_to_closest_feature | 2.7064 | 0.4001 |
 
 ## Do not report these numbers as performance
 

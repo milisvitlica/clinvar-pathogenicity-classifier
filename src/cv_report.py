@@ -34,6 +34,7 @@ import pandas as pd
 from sklearn.metrics import roc_auc_score
 
 from features import PHYLOP_CAVEAT, classification_metrics_at_threshold, pick_threshold, probability_metrics
+from variant_features import variant_type_from_names
 
 DEFAULT_EXCLUDE = ("BRCA1", "BRCA2")
 MIN_GENE_VARIANTS = 20  # genes smaller than this are skipped in per-gene metrics
@@ -431,6 +432,39 @@ def baseline_gain(result: dict) -> dict[str, pd.DataFrame]:
     return out
 
 
+def missense_scores(result: dict) -> pd.DataFrame:
+    """Scores on the MISSENSE variants only (the VUS-like subset), next to the all-variant scores.
+
+    About 83% of the VUS are missense, but in the labelled data nonsense, synonymous and splice-site
+    variants are almost always pathogenic / benign, so the pooled scores are flattered by easy classes.
+    This is the same out-of-fold predictions restricted to missense variants, scored per outer fold
+    (mean and std over folds). One row per algorithm, baseline and the SELECTED pipeline.
+    """
+    folded = result["folded"]
+    vtype = folded["variant_type"] if "variant_type" in folded.columns else variant_type_from_names(folded["Name"])
+    missense_ids = set(folded.loc[vtype.to_numpy() == "missense", "VariationID"])
+    sources = {**result.get("oof_by_estimator", {}), "SELECTED pipeline": result["oof"]}
+    rows = []
+    for who, oof in sources.items():
+        part = oof[oof["VariationID"].isin(missense_ids)]
+        mis, allv = per_fold_metrics(part), per_fold_metrics(oof)
+        rows.append(
+            {
+                "who": f"{who} (baseline)" if who in result.get("baselines", []) else who,
+                "n_missense": len(part),
+                "prevalence": float(part["y_true"].mean()),
+                "roc_auc": mis["roc_auc"].mean(),
+                "roc_auc_std": mis["roc_auc"].std(),
+                "log_loss": mis["log_loss"].mean(),
+                "log_loss_std": mis["log_loss"].std(),
+                "brier": mis["brier"].mean(),
+                "roc_auc_all_types": allv["roc_auc"].mean(),
+                "log_loss_all_types": allv["log_loss"].mean(),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def winner_consistency(result: dict, *, tol: float = 0.005, top: int = 5, verbose: bool = True) -> dict:
     """Are the winning hyperparameters the same in every outer fold?
 
@@ -535,7 +569,7 @@ def report_nested_cv(
     """Run every extra report on a nested-CV ``result``.
 
     Returns ``summary`` (by-fold and per-gene metrics, all genes vs excl. BRCA1/2),
-    ``by_fold``, ``per_gene``, ``ece`` (table), ``baseline_gain`` (selected pipeline vs each baseline, when
+    ``by_fold``, ``per_gene``, ``ece`` (table), ``missense`` (scores on missense variants only), ``baseline_gain`` (selected pipeline vs each baseline, when
     the result has baselines) and, if ``plot``, the ``figure``.
     """
     oof = result["oof"]
@@ -553,6 +587,8 @@ def report_nested_cv(
     ece_table = pd.DataFrame(ece_rows)
 
     out = {"summary": summary, "by_fold": by_fold, "per_gene": per_gene, "ece": ece_table}
+    if "folded" in result:
+        out["missense"] = missense_scores(result)
     gains = baseline_gain(result) if "per_algorithm" in result else {}
     if gains:
         out["baseline_gain"] = gains
@@ -573,5 +609,9 @@ def report_nested_cv(
             print(f"\nSELECTED pipeline vs {name} baseline, paired by outer fold "
                   "(log-loss/Brier gain < 0 and ROC-AUC gain > 0 mean the model is better):")
             print(table.round(3).to_string())
+        if "missense" in out:
+            print("\nMISSENSE variants only (the VUS-like subset), per outer fold mean; "
+                  "right-hand columns = all variant types:")
+            print(out["missense"].round(3).to_string(index=False))
         print("\n" + PHYLOP_CAVEAT)
     return out

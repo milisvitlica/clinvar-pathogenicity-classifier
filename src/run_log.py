@@ -306,6 +306,7 @@ def save_compare_run(result: dict, *, log_dir: Path | None = None) -> Path:
         DEFAULT_EXCLUDE,
         baseline_gain,
         calibration_check,
+        missense_scores,
         per_gene_metrics,
         reliability_table,
         summarize,
@@ -314,6 +315,8 @@ def save_compare_run(result: dict, *, log_dir: Path | None = None) -> Path:
 
     per_gene = per_gene_metrics(result["oof"])
     per_gene.to_csv(out / "per_gene.csv", index=False)
+    missense = missense_scores(result)
+    missense.to_csv(out / "missense.csv", index=False)
     views = summarize(result["oof"]).reset_index()
     views.to_csv(out / "brca_excluded.csv", index=False)
     calib = calibration_check(result, plot=False, verbose=False)
@@ -401,6 +404,15 @@ then refit and scored on the outer test fold. So:
 
 Times each algorithm was selected: {", ".join(f"{k} {v}/{n_folds}" for k, v in counts.items())}.
 
+## Missense variants only (the number that matters for VUS)
+
+About 83% of the VUS are missense. The labelled data also holds many easy variants (nonsense, splice-site:
+almost all pathogenic; synonymous: almost all benign), which lift the scores above. The same out-of-fold
+predictions, scored only on missense variants (per outer fold, mean and std over folds). The right-hand
+columns repeat the all-variant scores for comparison. Read this table, not the one above, for VUS.
+
+{_md_table(missense)}
+
 ## Calibration: ECE (pooled out-of-fold predictions, lower is better)
 
 ECE = average gap between predicted probability and the observed pathogenic rate, over 10 equal-count bins.
@@ -475,6 +487,7 @@ log-loss, so a setting that overfits (for example too many trees) loses in the i
 
 - `comparison.csv`: the results table above.
 - `ece.csv`: the ECE table above.
+- `missense.csv`: the missense-only table above.
 - `brca_excluded.csv`: the all-genes vs excl. BRCA1/2 table above.
 - `per_gene.csv`: metrics inside every held-out gene (SELECTED pipeline).
 - `platt_check.csv`: raw vs Platt vs isotonic.

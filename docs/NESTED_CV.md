@@ -146,11 +146,12 @@ Mostly yes, with two caveats.
 
 ## Caveats about the scores
 
-- **phyloP is partly circular.** It is the dominant feature (ROC-AUC about 0.69 without it, 0.89 with it), and ClinVar
+- **phyloP is partly circular.** It is the dominant feature (ROC-AUC was about 0.69 without it, 0.89 with it, measured with the original 17 features), and ClinVar
   labellers use conservation as supporting evidence (ACMG PP3/BP4). It is kept, with this caveat.
-- **Pooled scores are probably optimistic for VUS.** Nonsense variants (18% of the labels) are almost all pathogenic and
-  synonymous ones (19%) almost all benign, while most VUS (83%) are missense (41% of the labels). Scores are not
-  broken down by variant class.
+- **Pooled scores are probably optimistic for VUS.** Nonsense (18%) and splice-site (6%) variants are almost all
+  pathogenic and synonymous ones (19%) almost all benign, while most VUS (83%) are missense (40% of the labels). The
+  log has a **missense-only** table (the same out-of-fold predictions restricted to missense variants): use it as the
+  estimate for VUS.
 
 ## What each log file tells you
 

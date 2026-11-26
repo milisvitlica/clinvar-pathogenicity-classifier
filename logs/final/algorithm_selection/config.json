@@ -129,14 +129,14 @@
   "n_genes": 137,
   "selected_estimator": "catboost",
   "selected_params": {
-    "subsample": 0.8,
-    "n_estimators": 400,
-    "learning_rate": 0.03,
-    "l2_leaf_reg": 3.0,
-    "depth": 4
+    "subsample": 0.7,
+    "n_estimators": 300,
+    "learning_rate": 0.05,
+    "l2_leaf_reg": 1.0,
+    "depth": 6
   },
-  "selected_threshold": 0.5068826570674565,
-  "tune_inner_mean_log_loss": 0.39984307087435644,
-  "written_at": "2026-11-25T23:37:04",
-  "git_commit": "053ff54"
+  "selected_threshold": 0.5210081761096457,
+  "tune_inner_mean_log_loss": 0.22204724986847252,
+  "written_at": "2026-11-26T16:25:38",
+  "git_commit": "aaf8520"
 }

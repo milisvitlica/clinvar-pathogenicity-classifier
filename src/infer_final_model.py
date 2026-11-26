@@ -6,7 +6,7 @@ Loads ``models/final_model.joblib`` + ``final_model_meta.json`` (written by ``tr
 scores every matched VUS and writes one row per variant to
 ``data/processed/vus_inference_predictions.parquet``: ids, gene, the model's input features,
 ``y_proba`` and the hard call at the saved (tuned) threshold. Explore it in
-``notebooks/modeling/final/explore_vus_predictions.ipynb``.
+``notebooks/eda/explore_vus_predictions.ipynb``.
 
 These variants were never training labels, so there is nothing to score against: the predictions
 are the model's call, not a ClinVar reclassification. Honest performance is in the nested CV log
@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     preds.to_parquet(args.output, index=False)
     print(f"Wrote {args.output} {preds.shape}")
-    print("Explore: notebooks/modeling/final/explore_vus_predictions.ipynb")
+    print("Explore: notebooks/eda/explore_vus_predictions.ipynb")
 
 
 if __name__ == "__main__":

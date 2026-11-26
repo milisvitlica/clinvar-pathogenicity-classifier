@@ -1,7 +1,8 @@
 # ClinVar Pathogenicity Classifier
 
 Predicts whether a genetic variant is **pathogenic** or **benign**, using expert-reviewed
-ClinVar labels plus protein features from UniProt and conservation (phyloP).
+ClinVar labels plus protein features from UniProt, conservation (phyloP) and amino-acid substitution scores
+(BLOSUM62, Grantham).
 
 Models are tested on **genes they have never seen**: a gene is never in both train and test.
 
@@ -71,6 +72,7 @@ What the notebook reports:
 | Per-gene mean / median | Score inside each held-out gene: "a typical new gene". |
 | Excluding BRCA1/BRCA2 | Same numbers without the two huge genes that dominate the data. |
 | Reliability curve + ECE | Does "80%" really mean 80% pathogenic? (see glossary) |
+| **Missense-only scores** | The same predictions scored on missense variants only: the VUS-like subset (see caveats). |
 | phyloP-only baseline | What the model adds beyond conservation alone (paired by outer fold). |
 | Train vs test gap | Overfit check: score on training genes minus score on held-out genes. |
 | Winner consistency | Do the 5 per-fold winning hyperparameter sets agree? (`winner_consistency`) |
@@ -102,7 +104,7 @@ python src/infer_final_model.py    # score the ClinVar VUS -> data/processed/vus
 2. **`train_final_model.py`**: reads that winner from the log and fits it on every labelled variant (no search) and saves
    `models/final_model.joblib` + `final_model_meta.json`. Works for all four algorithms.
 3. **`infer_final_model.py`**: scores every VUS with the saved model and threshold, and writes the predictions with
-   the input features. `notebooks/modeling/final/explore_vus_predictions.ipynb` only reads that file (plus the nested-CV
+   the input features. `notebooks/eda/explore_vus_predictions.ipynb` only reads that file (plus the nested-CV
    result) and explores it: share called pathogenic, probability distribution, per gene, vs phyloP, most confident calls.
 
 The nested-CV scores are the performance estimate. The final model's own tuning score is not.
@@ -111,12 +113,16 @@ The nested-CV scores are the performance estimate. The final model's own tuning 
 
 - **Class balance** is about 55% pathogenic overall, but between 36% and 74% per fold.
 - **BRCA1 and BRCA2** are 31% of all variants, so always look at the per-gene numbers too.
-- **PhyloP is a very strong feature and it is partly circular.** ROC-AUC is about 0.69 without it and 0.89 with it.
+- **PhyloP is a very strong feature and it is partly circular.** ROC-AUC was about 0.69 without it and 0.89 with it (measured with the original 17 features).
   ClinVar labellers use conservation as supporting evidence (ACMG PP3/BP4), so some of its lift is labellers agreeing
   with themselves. We keep it, because without it the model has almost no signal.
 - **The pooled scores are probably optimistic for VUS.** The training labels contain many easy variants: nonsense
-  (18%, almost all pathogenic) and synonymous (19%, almost all benign), while most VUS (83%) are missense (41% of the
-  training set). Scores are **not** broken down by variant class; treat this as a caveat.
+  (18%, almost all pathogenic), synonymous (19%, almost all benign) and splice-site (6%, almost all pathogenic), while
+  most VUS (83%) are missense (40% of the training set). The log therefore has one extra table, **missense variants
+  only**, with the same out-of-fold predictions. Use that table, not the pooled one, as the estimate for VUS.
+- **Substitution scores (BLOSUM62, Grantham) exist only for missense variants** (missing otherwise). The
+  `variant_type` feature (missense, synonymous, nonsense, start_lost, splice_site, other_noncoding) tells the model
+  what kind of variant it is, which it could not know before.
 - **Most VUS are in genes that are also in the training data** (99.7% of VUS rows; 121 of 124 VUS genes).
   Our CV hides whole genes, so it measures the harder case "a gene the model has never seen". For VUS
   in a gene we trained on, the model could also learn that gene's pathogenic rate (a gene-level prior),
@@ -128,7 +134,7 @@ The nested-CV scores are the performance estimate. The final model's own tuning 
   compare test scores.
 - **Nested CV is still sensible with 137 genes**, but noisy: the effective sample size is about the number
   of genes, not 11.5k variants. See `docs/NESTED_CV.md`.
-- **The model calls 72% of VUS pathogenic**, against 55% among the labelled variants. VUS are mostly missense at
+- **The model calls 64% of VUS pathogenic** (20-feature model), against 55% among the labelled variants. VUS are mostly missense at
   conserved positions, where phyloP pushes the score up; see `explore_vus_predictions.ipynb`.
 
 ## Glossary
@@ -151,6 +157,7 @@ The nested-CV scores are the performance estimate. The final model's own tuning 
 src/
   ingest_*.py, clean_*.py, join_*.py, position_matching_*.py   build the data
   features.py        feature matrix, XGBoost fit, metrics
+  variant_features.py  variant type, BLOSUM62 / Grantham scores
   cv_train_eval.py   gene folds + XGBoost search space
   cv_baselines.py    per-algorithm fit, inner tuning, outer scoring
   cv_compare.py      ONE nested CV that compares and selects among all algorithms
@@ -165,6 +172,6 @@ docs/
 logs/                hyperparameter-selection logs (small text files, safe to commit)
 notebooks/
   eda/               data exploration
-  modeling/final/    explore_vus_predictions (reads the VUS predictions, no training)
+  eda/               also explore_vus_predictions (reads the VUS predictions, no training)
 data/  models/       generated, not in git
 ```

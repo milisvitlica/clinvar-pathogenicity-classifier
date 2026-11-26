@@ -44,6 +44,8 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from xgboost import XGBClassifier
 
+from variant_features import add_variant_features
+
 project_root = Path(__file__).resolve().parents[1]
 data_processed = project_root / "data/processed"
 
@@ -61,11 +63,15 @@ DEFAULT_SEED = 42
 #   Chromosome / Length — nearly constant within a gene (identity leak).
 # gnomAD AF is EDA-only: ClinVar P/B labels already use ACMG BA1/BS1/PM2.
 # phylop_100way: PP3/BP4-style conservation (supporting/moderate, not BA1).
+# blosum62 / grantham: amino-acid substitution scores, missense only (NaN otherwise); variant_type says
+#   what kind of variant it is (see variant_features.py).
 NUMERIC_FEATURES = [
     "protein_position",
     "relative_protein_position",
     "distance_to_closest_feature",
     "phylop_100way",
+    "blosum62",
+    "grantham",
 ]
 
 BOOLEAN_FEATURES = [
@@ -82,6 +88,7 @@ BOOLEAN_FEATURES = [
 ]
 
 CATEGORICAL_FEATURES = [
+    "variant_type",
     "closest_feature_type",
     "ReferenceAlleleVCF",
     "AlternateAlleleVCF",
@@ -242,6 +249,7 @@ def prepare_modeling_frame(df: pd.DataFrame) -> pd.DataFrame:
     frame = _dedupe_matched_variants(frame)
     frame = _add_relative_protein_position(frame)
     frame = add_phylop_features(frame)
+    frame = add_variant_features(frame)
 
     if frame[GROUP_COLUMN].isna().any():
         raise ValueError("Modeling rows are missing gene labels needed for the group split.")
@@ -253,8 +261,8 @@ PHYLOP_CAVEAT = (
     "CAVEAT: phyloP conservation is the dominant feature and is partly circular: ClinVar labellers use "
     "conservation as supporting evidence (ACMG PP3/BP4), so some of its lift is labellers agreeing with themselves. "
     "The pooled scores are also flattered by easy variant classes (nonsense variants are almost all pathogenic, "
-    "synonymous almost all benign), while most VUS are missense. Read the pooled scores as optimistic for VUS; "
-    "they are not broken down by variant class."
+    "synonymous almost all benign, splice-site almost all pathogenic), while most VUS are missense. Read the pooled "
+    "scores as optimistic for VUS; the missense-only scores are the ones that matter for them."
 )
 
 
@@ -276,6 +284,7 @@ def prepare_inference_frame(
     frame = _dedupe_matched_variants(frame)
     frame = _add_relative_protein_position(frame)
     frame = add_phylop_features(frame)
+    frame = add_variant_features(frame)
 
     if frame[GROUP_COLUMN].isna().any():
         raise ValueError("Inference rows are missing gene labels.")
